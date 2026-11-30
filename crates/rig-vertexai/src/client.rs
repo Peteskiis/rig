@@ -124,6 +124,10 @@ impl ClientBuilder {
             location,
             credentials,
             vertex_client: Arc::new(OnceCell::new()),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| VertexAiClientError::PredictionService(e.to_string()))?,
         })
     }
 }
@@ -138,7 +142,8 @@ impl Default for ClientBuilder {
 pub struct Client {
     project: String,
     location: String,
-    credentials: Credentials,
+    pub(crate) credentials: Credentials,
+    pub(crate) http: reqwest::Client,
     pub(crate) vertex_client:
         Arc<OnceCell<Result<vertexai::client::PredictionService, VertexAiClientError>>>,
 }

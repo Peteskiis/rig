@@ -9529,8 +9529,13 @@ name = "rig-vertexai"
 version = "0.3.6"
 dependencies = [
  "anyhow",
+ "async-stream",
+ "base64 0.22.1",
+ "eventsource-stream",
+ "futures",
  "google-cloud-aiplatform-v1",
  "google-cloud-auth",
+ "reqwest 0.13.3",
  "rig-core",
  "schemars 1.2.1",
  "serde",

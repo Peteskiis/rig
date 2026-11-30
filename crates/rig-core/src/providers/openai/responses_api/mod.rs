@@ -538,6 +538,11 @@ fn openai_reasoning_from_core(
     let mut encrypted_content = None;
     for content in &reasoning.content {
         match content {
+            crate::message::ReasoningContent::PartSignature { .. } => {
+                return Err(MessageError::ConversionError(
+                    "Vertex part signatures require Vertex GenerateContent".into(),
+                ));
+            }
             crate::message::ReasoningContent::Text { text, .. }
             | crate::message::ReasoningContent::Summary(text) => {
                 summary.push(ReasoningSummary::new(text));

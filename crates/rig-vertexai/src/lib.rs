@@ -20,6 +20,7 @@
 
 pub mod client;
 pub mod completion;
+mod streaming;
 pub(crate) mod types;
 
 pub use client::{Client, ClientBuilder};

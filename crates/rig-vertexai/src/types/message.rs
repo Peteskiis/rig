@@ -1,6 +1,9 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use google_cloud_aiplatform_v1 as vertexai;
 use rig_core::completion::CompletionError;
-use rig_core::message::{AssistantContent, Message, Text, ToolResultContent, UserContent};
+use rig_core::message::{
+    DocumentSourceKind, Message, MimeType, Text, ToolResult, ToolResultContent, UserContent,
+};
 
 pub struct RigMessage(pub Message);
 
@@ -19,44 +22,14 @@ impl TryFrom<RigMessage> for vertexai::model::Content {
                         UserContent::Text(Text { text }) => {
                             Ok(vertexai::model::Part::new().set_text(text))
                         }
-                        UserContent::ToolResult(tool_result) => {
-                            // vertexai tool calling response takes in a serde_json::Map. For now we bundle all
-                            // outputs into a single key and the value will either be a Value or Array depending on num outputs
-                            let outputs: Vec<serde_json::Value> = tool_result
-                                .content
-                                .iter()
-                                .map(|content| match content {
-                                    ToolResultContent::Text(Text { text }) => {
-                                        serde_json::Value::String(text.clone())
-                                    }
-                                    ToolResultContent::Image(_) => {
-                                        tracing::warn!("Tool call result contains image, which is not supported at this time");
-                                        serde_json::Value::String(
-                                            "Image result (not serialized)".to_string(),
-                                        )
-                                    }
-                                })
-                                .collect();
-
-                            let output_value = match outputs.as_slice() {
-                                [single] => single.clone(),
-                                _ => serde_json::Value::Array(outputs),
-                            };
-
-                            let mut response_struct = serde_json::Map::new();
-                            response_struct.insert("output".to_string(), output_value);
-
-                            let function_response = vertexai::model::FunctionResponse::new()
-                                .set_name(tool_result.id.clone())
-                                .set_response(response_struct);
-
-                            Ok(vertexai::model::Part::new()
-                                .set_function_response(function_response))
+                        UserContent::Image(image) => inline(image.data, image.media_type),
+                        UserContent::Document(document) => {
+                            inline(document.data, document.media_type)
                         }
-                        _ => Err(CompletionError::ProviderError(format!(
-                            "Unsupported user content type: {:?}",
-                            user_content
-                        ))),
+                        UserContent::ToolResult(result) => tool_response(result),
+                        _ => Err(CompletionError::RequestError(
+                            "unsupported Vertex user content".into(),
+                        )),
                     })
                     .collect();
 
@@ -65,43 +38,71 @@ impl TryFrom<RigMessage> for vertexai::model::Content {
                     .set_role("user")
                     .set_parts(parts))
             }
-            Message::Assistant { content, .. } => {
-                let parts: Result<Vec<vertexai::model::Part>, _> = content
-                    .into_iter()
-                    .map(|assistant_content| match assistant_content {
-                        AssistantContent::Text(Text { text }) => {
-                            Ok(vertexai::model::Part::new().set_text(text))
-                        }
-                        AssistantContent::ToolCall(tool_call) => {
-                            let struct_val = match tool_call.function.arguments {
-                                serde_json::Value::Object(map) => map,
-                                _ => {
-                                    return Err(CompletionError::ProviderError(
-                                        "Expected JSON object for Struct conversion".to_string(),
-                                    ));
-                                }
-                            };
-
-                            let function_call = vertexai::model::FunctionCall::new()
-                                .set_name(tool_call.function.name.clone())
-                                .set_args(struct_val);
-
-                            Ok(vertexai::model::Part::new().set_function_call(function_call))
-                        }
-                        _ => Err(CompletionError::ProviderError(format!(
-                            "Unsupported assistant content type: {:?}",
-                            assistant_content
-                        ))),
-                    })
-                    .collect();
-
-                let parts = parts?;
-                Ok(vertexai::model::Content::new()
-                    .set_role("model")
-                    .set_parts(parts))
-            }
+            Message::Assistant { content, .. } => super::assistant::assistant(content),
         }
     }
+}
+
+fn inline<T: MimeType>(
+    source: DocumentSourceKind,
+    media: Option<T>,
+) -> Result<vertexai::model::Part, CompletionError> {
+    let mime = media
+        .ok_or_else(|| CompletionError::RequestError("Vertex media type is required".into()))?;
+    let bytes = match source {
+        DocumentSourceKind::Base64(data) => STANDARD
+            .decode(data)
+            .map_err(|_| CompletionError::RequestError("invalid base64 for Vertex media".into()))?,
+        DocumentSourceKind::Raw(data) => data,
+        DocumentSourceKind::String(text) => text.into_bytes(),
+        DocumentSourceKind::Url(url) => {
+            return Ok(vertexai::model::Part::new().set_file_data(
+                vertexai::model::FileData::new()
+                    .set_file_uri(url)
+                    .set_mime_type(mime.to_mime_type()),
+            ));
+        }
+        _ => {
+            return Err(CompletionError::RequestError(
+                "unsupported Vertex media source".into(),
+            ));
+        }
+    };
+    Ok(vertexai::model::Part::new().set_inline_data(
+        vertexai::model::Blob::new()
+            .set_mime_type(mime.to_mime_type())
+            .set_data(bytes),
+    ))
+}
+
+fn tool_response(result: ToolResult) -> Result<vertexai::model::Part, CompletionError> {
+    let mut text = Vec::new();
+    let mut media = Vec::new();
+    for item in result.content {
+        match item {
+            ToolResultContent::Text(t) => text.push(serde_json::Value::String(t.text)),
+            ToolResultContent::Image(image) => media.push(inline(image.data, image.media_type)?),
+        }
+    }
+    let output = if text.len() == 1 {
+        text.remove(0)
+    } else {
+        serde_json::Value::Array(text)
+    };
+    let mut wire = serde_json::Map::new();
+    wire.insert("name".into(), result.id.into());
+    wire.insert("response".into(), serde_json::json!({"output":output}));
+    if let Some(id) = result.call_id {
+        wire.insert("id".into(), id.into());
+    }
+    if !media.is_empty() {
+        wire.insert("parts".into(), serde_json::to_value(media)?);
+    }
+    Ok(
+        vertexai::model::Part::new().set_function_response(serde_json::from_value::<
+            vertexai::model::FunctionResponse,
+        >(wire.into())?),
+    )
 }
 
 #[cfg(test)]
@@ -109,7 +110,7 @@ mod tests {
     use super::*;
     use google_cloud_aiplatform_v1 as vertexai;
     use rig_core::OneOrMany;
-    use rig_core::message::{Message, Text, ToolResult, ToolResultContent};
+    use rig_core::message::{AssistantContent, Message, Text, ToolResult, ToolResultContent};
 
     #[test]
     fn test_user_text_message_conversion() {

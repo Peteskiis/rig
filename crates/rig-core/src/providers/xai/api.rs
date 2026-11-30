@@ -199,6 +199,11 @@ impl TryFrom<RigMessage> for Vec<Message> {
             let mut summary = Vec::new();
             for reasoning_content in content {
                 match reasoning_content {
+                    ReasoningContent::PartSignature { .. } => {
+                        return Err(CompletionError::RequestError(
+                            "Vertex part signatures require Vertex GenerateContent".into(),
+                        ));
+                    }
                     ReasoningContent::Text { text, .. } | ReasoningContent::Summary(text) => {
                         summary.push(ReasoningSummary::SummaryText { text });
                     }

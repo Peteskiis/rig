@@ -13,7 +13,8 @@ fn invalid(reason: &str) -> CompletionError {
 
 #[derive(Default)]
 struct Signatures {
-    text: VecDeque<(usize, usize, String)>,
+    text: VecDeque<(usize, usize, usize, String)>,
+    replayed_calls: usize,
     calls: HashMap<String, String>,
 }
 
@@ -28,9 +29,11 @@ impl Signatures {
                             SignedPart::Text {
                                 start_byte,
                                 end_byte,
+                                preceding_calls,
                             } => signatures.text.push_back((
                                 *start_byte,
                                 *end_byte,
+                                *preceding_calls,
                                 signature.clone(),
                             )),
                             SignedPart::ToolCall { id } => {
@@ -58,8 +61,10 @@ impl Signatures {
     ) -> Result<(), CompletionError> {
         let end = *offset + buffer.len();
         let mut cursor = *offset;
-        while self.text.front().is_some_and(|(_, stop, _)| *stop <= end) {
-            let (start, stop, signature) = self
+        while self.text.front().is_some_and(|(start, stop, calls, _)| {
+            *stop <= end && (start != stop || *calls <= self.replayed_calls)
+        }) {
+            let (start, stop, _, signature) = self
                 .text
                 .pop_front()
                 .ok_or_else(|| invalid("missing Vertex text signature"))?;
@@ -110,6 +115,7 @@ pub(super) fn assistant(content: OneOrMany<AssistantContent>) -> Result<Content,
             AssistantContent::Text(t) => text.push_str(&t.text),
             AssistantContent::ToolCall(call) => {
                 signatures.flush_text(&mut text, &mut offset, &mut parts)?;
+                signatures.replayed_calls += 1;
                 let mut wire = serde_json::Map::new();
                 wire.insert("name".into(), call.function.name.into());
                 wire.insert("args".into(), call.function.arguments);
@@ -154,4 +160,39 @@ pub(super) fn assistant(content: OneOrMany<AssistantContent>) -> Result<Content,
         return Err(invalid("Vertex signature has no matching message part"));
     }
     Ok(Content::new().set_role("model").set_parts(parts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::completion_response::assistant_parts;
+
+    #[test]
+    fn empty_signature_stays_on_its_side_of_a_call() {
+        let call = Part::new().set_function_call(
+            FunctionCall::new()
+                .set_name("lookup")
+                .set_args(serde_json::Map::new()),
+        );
+        let empty = Part::new().set_text("").set_thought_signature(vec![97]);
+        for parts in [
+            vec![call.clone(), empty.clone()],
+            vec![empty.clone(), call.clone()],
+            vec![Part::new().set_text("x"), call, empty],
+        ] {
+            let mut bytes = 0;
+            let mut calls = 0;
+            let mut projected: Vec<_> = parts
+                .iter()
+                .flat_map(|p| assistant_parts(p, &mut bytes, &mut calls).unwrap())
+                .collect();
+            // OpenAI-compatible history projects reasoning metadata before tool calls.
+            projected.sort_by_key(|item| !matches!(item, AssistantContent::Reasoning(_)));
+            let replay = assistant(OneOrMany::many(projected).unwrap()).unwrap();
+            assert_eq!(
+                serde_json::to_value(replay.parts).unwrap(),
+                serde_json::to_value(parts).unwrap()
+            );
+        }
+    }
 }

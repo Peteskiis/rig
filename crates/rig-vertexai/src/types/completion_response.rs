@@ -26,8 +26,9 @@ impl TryFrom<VertexGenerateContentOutput> for CompletionResponse<VertexGenerateC
         let mut assistant_contents = Vec::new();
 
         let mut text_bytes = 0;
+        let mut calls = 0;
         for part in &content.parts {
-            assistant_contents.extend(assistant_parts(part, &mut text_bytes)?);
+            assistant_contents.extend(assistant_parts(part, &mut text_bytes, &mut calls)?);
         }
 
         if assistant_contents.is_empty() {
@@ -59,6 +60,7 @@ impl TryFrom<VertexGenerateContentOutput> for CompletionResponse<VertexGenerateC
 pub(crate) fn assistant_parts(
     part: &vertexai::model::Part,
     text_bytes: &mut usize,
+    calls: &mut usize,
 ) -> Result<Vec<AssistantContent>, CompletionError> {
     let signature =
         (!part.thought_signature.is_empty()).then(|| STANDARD.encode(&part.thought_signature));
@@ -75,6 +77,7 @@ pub(crate) fn assistant_parts(
             SignedPart::Text {
                 start_byte,
                 end_byte: *text_bytes,
+                preceding_calls: *calls,
             },
         )
     } else if let Some(call) = part.function_call() {
@@ -90,6 +93,7 @@ pub(crate) fn assistant_parts(
             .and_then(|id| id.as_str())
             .unwrap_or(&call.name)
             .to_owned();
+        *calls += 1;
         let function = ToolFunction::new(
             call.name.clone(),
             serde_json::Value::Object(call.args.clone().unwrap_or_default()),

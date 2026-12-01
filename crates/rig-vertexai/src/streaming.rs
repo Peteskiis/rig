@@ -30,6 +30,7 @@ impl GetTokenUsage for VertexStreamResponse {
 struct StreamState {
     terminal: VertexStreamResponse,
     text_bytes: usize,
+    calls: usize,
 }
 
 impl StreamState {
@@ -50,7 +51,7 @@ impl StreamState {
             }
             if let Some(content) = candidate.content {
                 for part in content.parts {
-                    for item in assistant_parts(&part, &mut self.text_bytes)? {
+                    for item in assistant_parts(&part, &mut self.text_bytes, &mut self.calls)? {
                         match item {
                             AssistantContent::Text(text) => {
                                 choices.push(RawStreamingChoice::Message(text.text))

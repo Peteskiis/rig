@@ -108,8 +108,15 @@ pub enum ReasoningContent {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SignedPart {
-    Text { start_byte: usize, end_byte: usize },
-    ToolCall { id: String },
+    Text {
+        start_byte: usize,
+        end_byte: usize,
+        #[serde(default)]
+        preceding_calls: usize,
+    },
+    ToolCall {
+        id: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

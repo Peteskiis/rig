@@ -2,20 +2,71 @@ use crate::types::message::RigMessage;
 use google_cloud_aiplatform_v1 as vertexai;
 use rig_core::completion::CompletionError;
 
-pub struct VertexCompletionRequest(pub rig_core::completion::CompletionRequest);
+pub struct VertexCompletionRequest<'a>(pub &'a rig_core::completion::CompletionRequest);
 
-impl VertexCompletionRequest {
+impl VertexCompletionRequest<'_> {
+    pub fn generate_content(
+        &self,
+    ) -> Result<vertexai::model::GenerateContentRequest, CompletionError> {
+        Ok(vertexai::model::GenerateContentRequest::new()
+            .set_contents(self.contents()?)
+            .set_generation_config(self.generation_config()?)
+            .set_or_clear_system_instruction(self.system_instruction())
+            .set_tools(self.tools())
+            .set_or_clear_tool_config(self.tool_config()))
+    }
+
     pub fn contents(&self) -> Result<Vec<vertexai::model::Content>, CompletionError> {
-        let mut contents = Vec::new();
-
-        for message in self.0.chat_history.iter() {
-            if matches!(message, rig_core::completion::Message::System { .. }) {
-                continue;
+        use rig_core::message::{AssistantContent, Message, UserContent};
+        let mut contents: Vec<vertexai::model::Content> = Vec::new();
+        let mut names = std::collections::HashMap::new();
+        let mut previous_results = false;
+        for mut message in self.0.chat_history.iter().cloned() {
+            let mut results_only = false;
+            match &mut message {
+                Message::System { .. } => continue,
+                Message::Assistant { content, .. } => {
+                    names.clear();
+                    for part in content.iter_mut() {
+                        if let AssistantContent::ToolCall(call) = part {
+                            if call.call_id.is_none() && call.id != call.function.name {
+                                call.call_id = Some(call.id.clone());
+                            }
+                            names.insert(
+                                call.id.clone(),
+                                (call.function.name.clone(), call.call_id.clone()),
+                            );
+                        }
+                    }
+                }
+                Message::User { content } => {
+                    results_only = content
+                        .iter()
+                        .all(|p| matches!(p, UserContent::ToolResult(_)));
+                    for part in content.iter_mut() {
+                        if let UserContent::ToolResult(result) = part {
+                            let (name, id) = names.remove(&result.id).ok_or_else(|| {
+                                CompletionError::ProviderError(
+                                    "unpaired Vertex function response".into(),
+                                )
+                            })?;
+                            result.id = name;
+                            result.call_id = id;
+                        }
+                    }
+                }
             }
-            let content = RigMessage(message.clone()).try_into()?;
-            contents.push(content);
+            let content: vertexai::model::Content = RigMessage(message).try_into()?;
+            if results_only
+                && previous_results
+                && let Some(last) = contents.last_mut()
+            {
+                last.parts.extend(content.parts);
+            } else {
+                contents.push(content);
+            }
+            previous_results = results_only;
         }
-
         Ok(contents)
     }
 
@@ -98,7 +149,7 @@ impl VertexCompletionRequest {
         )
     }
 
-    pub fn generation_config(&self) -> Option<vertexai::model::GenerationConfig> {
+    pub fn generation_config(&self) -> Result<vertexai::model::GenerationConfig, CompletionError> {
         let mut config = vertexai::model::GenerationConfig::new();
 
         if let Some(temperature) = self.0.temperature {
@@ -106,12 +157,29 @@ impl VertexCompletionRequest {
         }
 
         if let Some(max_tokens) = self.0.max_tokens {
-            config = config.set_max_output_tokens(max_tokens as i32);
+            config = config.set_max_output_tokens(i32::try_from(max_tokens).map_err(|_| {
+                CompletionError::RequestError("Vertex max tokens exceeds i32".into())
+            })?);
         }
 
         config = config.set_candidate_count(1);
 
-        Some(config)
+        if let Some(thinking) = self
+            .0
+            .additional_params
+            .as_ref()
+            .and_then(|p| p.get("thinkingConfig"))
+        {
+            config = config.set_thinking_config(serde_json::from_value::<
+                vertexai::model::generation_config::ThinkingConfig,
+            >(thinking.clone())?);
+        }
+        if let Some(schema) = &self.0.output_schema {
+            config = config
+                .set_response_mime_type("application/json")
+                .set_response_json_schema(serde_json::to_value(schema)?);
+        }
+        Ok(config)
     }
 }
 
@@ -159,7 +227,7 @@ mod tests {
             ..minimal_request()
         };
 
-        let vertex_request = VertexCompletionRequest(request);
+        let vertex_request = VertexCompletionRequest(&request);
         let tool_config = vertex_request.tool_config();
 
         assert!(tool_config.is_some());
@@ -190,7 +258,7 @@ mod tests {
             ..minimal_request()
         };
 
-        let vertex_request = VertexCompletionRequest(request);
+        let vertex_request = VertexCompletionRequest(&request);
         let tool_config = vertex_request.tool_config();
 
         assert!(tool_config.is_some());
@@ -221,7 +289,7 @@ mod tests {
             ..minimal_request()
         };
 
-        let vertex_request = VertexCompletionRequest(request);
+        let vertex_request = VertexCompletionRequest(&request);
         let tool_config = vertex_request.tool_config();
 
         assert!(tool_config.is_some());
@@ -254,7 +322,7 @@ mod tests {
             ..minimal_request()
         };
 
-        let vertex_request = VertexCompletionRequest(request);
+        let vertex_request = VertexCompletionRequest(&request);
         let tool_config = vertex_request.tool_config();
 
         assert!(tool_config.is_some());
@@ -282,7 +350,7 @@ mod tests {
             ..minimal_request()
         };
 
-        let vertex_request = VertexCompletionRequest(request);
+        let vertex_request = VertexCompletionRequest(&request);
         let system_instruction = vertex_request.system_instruction();
 
         assert!(system_instruction.is_some());
@@ -312,7 +380,7 @@ mod tests {
             ..minimal_request()
         };
 
-        let vertex_request = VertexCompletionRequest(request);
+        let vertex_request = VertexCompletionRequest(&request);
 
         let system_instruction = vertex_request.system_instruction();
         assert!(system_instruction.is_some());
@@ -348,7 +416,7 @@ mod tests {
             ..minimal_request()
         };
 
-        let vertex_request = VertexCompletionRequest(request);
+        let vertex_request = VertexCompletionRequest(&request);
         let tools = vertex_request.tools();
 
         assert!(tools.is_some());
@@ -380,7 +448,7 @@ mod tests {
             ..minimal_request()
         };
 
-        let vertex_request = VertexCompletionRequest(request);
+        let vertex_request = VertexCompletionRequest(&request);
         let tool_config = vertex_request.tool_config();
 
         assert!(tool_config.is_some());
@@ -411,7 +479,7 @@ mod tests {
             ..minimal_request()
         };
 
-        let vertex_request = VertexCompletionRequest(request);
+        let vertex_request = VertexCompletionRequest(&request);
         let tools = vertex_request.tools();
 
         assert!(tools.is_some());
@@ -451,7 +519,7 @@ mod tests {
             ..minimal_request()
         };
 
-        let vertex_request = VertexCompletionRequest(request);
+        let vertex_request = VertexCompletionRequest(&request);
         let tools = vertex_request.tools();
 
         assert!(tools.is_some());
@@ -475,10 +543,10 @@ mod tests {
             ..minimal_request()
         };
 
-        let vertex_request = VertexCompletionRequest(request);
+        let vertex_request = VertexCompletionRequest(&request);
         let generation_config = vertex_request.generation_config();
 
-        assert!(generation_config.is_some());
+        assert!(generation_config.is_ok());
         let config = generation_config.unwrap();
         assert_eq!(config.temperature, Some(0.7));
         assert_eq!(config.max_output_tokens, Some(100));

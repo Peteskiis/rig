@@ -1892,14 +1892,20 @@ pub mod interactions_api_types {
                                 message::ReasoningContent::Summary(text)
                                 | message::ReasoningContent::Encrypted(text) => text,
                                 message::ReasoningContent::Redacted { data } => data,
+                                message::ReasoningContent::PartSignature { .. } => {
+                                    return Err(message::MessageError::ConversionError(
+                                        "Vertex part signatures require Vertex GenerateContent"
+                                            .into(),
+                                    ));
+                                }
                             };
 
-                            ThoughtSummaryContent::Text(TextContent {
+                            Ok(ThoughtSummaryContent::Text(TextContent {
                                 text,
                                 annotations: None,
-                            })
+                            }))
                         })
-                        .collect();
+                        .collect::<Result<Vec<_>, message::MessageError>>()?;
 
                     Ok(Self::Thought(ThoughtContent {
                         signature,

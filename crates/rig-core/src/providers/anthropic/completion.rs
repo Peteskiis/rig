@@ -610,6 +610,11 @@ fn anthropic_content_from_assistant_content(
             let mut converted = Vec::new();
             for block in reasoning.content {
                 match block {
+                    message::ReasoningContent::PartSignature { .. } => {
+                        return Err(MessageError::ConversionError(
+                            "Vertex part signatures require Vertex GenerateContent".into(),
+                        ));
+                    }
                     message::ReasoningContent::Text { text, signature } => {
                         converted.push(Content::Thinking {
                             thinking: text,

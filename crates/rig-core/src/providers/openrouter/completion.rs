@@ -1485,6 +1485,12 @@ impl TryFrom<OneOrMany<message::AssistantContent>> for Vec<Message> {
                         for reasoning_block in &r.content {
                             let index = Some(reasoning_details.len());
                             match reasoning_block {
+                                message::ReasoningContent::PartSignature { .. } => {
+                                    return Err(Self::Error::ConversionError(
+                                        "Vertex part signatures require Vertex GenerateContent"
+                                            .into(),
+                                    ));
+                                }
                                 message::ReasoningContent::Text { text, signature } => {
                                     reasoning_details.push(ReasoningDetails::Text {
                                         id: r.id.clone(),

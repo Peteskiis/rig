@@ -90,12 +90,33 @@ pub enum ReasoningContent {
         #[serde(skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    /// Opaque signature bound to a visible answer span or a function call.
+    /// Offsets are measured in UTF-8 bytes of the complete assistant text.
+    PartSignature {
+        target: SignedPart,
+        signature: String,
+    },
     /// Provider-encrypted reasoning payload.
     Encrypted(String),
     /// Redacted reasoning payload preserved as opaque data.
     Redacted { data: String },
     /// Provider-generated reasoning summary text.
     Summary(String),
+}
+
+/// Identifies the original assistant part bound by a provider signature.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SignedPart {
+    Text {
+        start_byte: usize,
+        end_byte: usize,
+        #[serde(default)]
+        preceding_calls: usize,
+    },
+    ToolCall {
+        id: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -159,6 +180,14 @@ impl Reasoning {
         }
     }
 
+    /// Preserve an opaque signature without displaying it as reasoning text.
+    pub fn part_signature(target: SignedPart, signature: String) -> Self {
+        Self {
+            id: None,
+            content: vec![ReasoningContent::PartSignature { target, signature }],
+        }
+    }
+
     /// Create an encrypted reasoning block.
     pub fn encrypted(data: impl Into<String>) -> Self {
         Self {
@@ -183,7 +212,7 @@ impl Reasoning {
                 ReasoningContent::Text { text, .. } => Some(text.as_str()),
                 ReasoningContent::Summary(summary) => Some(summary.as_str()),
                 ReasoningContent::Redacted { data } => Some(data.as_str()),
-                ReasoningContent::Encrypted(_) => None,
+                ReasoningContent::Encrypted(_) | ReasoningContent::PartSignature { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("\n")

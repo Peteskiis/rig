@@ -1,15 +1,14 @@
 //! All supported models: <https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/gemini>
 
 use super::Client;
+pub use crate::streaming::VertexStreamResponse;
 use crate::types::{
     completion_request::VertexCompletionRequest, completion_response::VertexGenerateContentOutput,
 };
 use rig_core::completion::{
-    CompletionError, CompletionModel as CompletionModelTrait, CompletionRequest,
-    CompletionResponse, GetTokenUsage,
+    CompletionError, CompletionModel as CompletionModelTrait, CompletionRequest, CompletionResponse,
 };
 use rig_core::streaming::StreamingCompletionResponse;
-use serde::{Deserialize, Serialize};
 
 /// `gemini-1.5-pro`
 pub const GEMINI_1_5_PRO: &str = "gemini-1.5-pro";
@@ -34,15 +33,6 @@ pub struct CompletionModel {
     pub model: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct PlaceholderStreamingResponse;
-
-impl GetTokenUsage for PlaceholderStreamingResponse {
-    fn token_usage(&self) -> Option<rig_core::completion::Usage> {
-        None
-    }
-}
-
 impl CompletionModel {
     pub fn new(client: Client, model: impl Into<String>) -> Self {
         Self {
@@ -58,19 +48,36 @@ impl CompletionModel {
         }
     }
 
-    fn model_path(&self) -> Result<String, CompletionError> {
+    /// Count the assembled contents, tools, system instruction and response schema.
+    pub async fn count_tokens(&self, request: &CompletionRequest) -> Result<u64, CompletionError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TokenCount {
+            total_tokens: u64,
+        }
+        let mut body = VertexCompletionRequest(request).generate_content()?;
+        body.tool_config = None;
+        let result = crate::streaming::post(self, "countTokens", &body)
+            .await?
+            .json::<TokenCount>()
+            .await
+            .map_err(|e| CompletionError::ProviderError(e.to_string()))?;
+        Ok(result.total_tokens)
+    }
+
+    pub(crate) fn model_path(&self) -> String {
         let project = self.client.project();
         let location = self.client.location();
-        Ok(format!(
+        format!(
             "projects/{project}/locations/{location}/publishers/google/models/{}",
             self.model
-        ))
+        )
     }
 }
 
 impl CompletionModelTrait for CompletionModel {
     type Response = VertexGenerateContentOutput;
-    type StreamingResponse = PlaceholderStreamingResponse;
+    type StreamingResponse = VertexStreamResponse;
 
     type Client = Client;
 
@@ -82,54 +89,21 @@ impl CompletionModelTrait for CompletionModel {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
-        tracing::debug!(
-            target: "rig_core::vertexai",
-            "Vertex AI completion request: {request:?}"
-        );
-
-        let vertex_request = VertexCompletionRequest(request);
-
-        let contents = vertex_request.contents()?;
-        let generation_config = vertex_request.generation_config();
-        let system_instruction = vertex_request.system_instruction();
-        let tools = vertex_request.tools();
-        let tool_config = vertex_request.tool_config();
-        let model_path = self.model_path()?;
-
-        let mut request_builder = self
+        let body = VertexCompletionRequest(&request)
+            .generate_content()?
+            .set_model(self.model_path());
+        let request_builder = self
             .client
             .get_inner()
             .await
             .map_err(|error| CompletionError::ProviderError(error.to_string()))?
             .generate_content()
-            .set_model(&model_path)
-            .set_contents(contents);
-
-        if let Some(config) = generation_config {
-            request_builder = request_builder.set_generation_config(config);
-        }
-
-        if let Some(system_instruction) = system_instruction {
-            request_builder = request_builder.set_system_instruction(system_instruction);
-        }
-
-        if let Some(tools) = tools {
-            request_builder = request_builder.set_tools([tools]);
-        }
-
-        if let Some(tool_config) = tool_config {
-            request_builder = request_builder.set_tool_config(tool_config);
-        }
+            .with_request(body);
 
         let response = request_builder
             .send()
             .await
             .map_err(|e| CompletionError::ProviderError(format!("Vertex AI API error: {e}")))?;
-
-        tracing::debug!(
-            target: "rig_core::vertexai",
-            "Vertex AI completion response: {response:?}"
-        );
 
         let vertex_output = VertexGenerateContentOutput(response);
         let completion_response = vertex_output.try_into()?;
@@ -139,10 +113,8 @@ impl CompletionModelTrait for CompletionModel {
 
     async fn stream(
         &self,
-        _request: CompletionRequest,
+        request: CompletionRequest,
     ) -> Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError> {
-        Err(CompletionError::ProviderError(
-            "Streaming is not supported for Vertex AI in this integration".to_string(),
-        ))
+        crate::streaming::stream(self, request).await
     }
 }

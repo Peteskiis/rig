@@ -159,7 +159,7 @@ Check both streaming and non-streaming paths.
 
 Run the smallest useful checks first, then broaden as needed.
 
-Before considering code complete, run when feasible:
+Use these local checks for Rust changes when feasible.
 
 ```bash
 cargo fmt

@@ -719,7 +719,8 @@ where
                             if diagnostics.response_id(&response.id) {
                                 span.record("gen_ai.response.id", response.id.as_str());
                             }
-                            if matches!(kind, ResponseChunkKind::ResponseCompleted) {
+                            let completed = matches!(kind, ResponseChunkKind::ResponseCompleted);
+                            if completed {
                                 diagnostics.mark_completed();
                                 span.record("gen_ai.response.model", response.model.as_str());
                             }
@@ -729,6 +730,11 @@ where
                                 diagnostics.log_failure(provider_name, &error);
                                 terminated_with_error = true;
                                 yield Err(error);
+                                break;
+                            }
+                            // The terminal event already supplied usage and tier. Waiting for
+                            // HTTP EOF could turn a completed call into a transport failure.
+                            if completed {
                                 break;
                             }
                         }
@@ -1055,7 +1061,12 @@ mod tests {
     ) -> super::StreamingCompletionResponse {
         let client = openai::Client::builder()
             .http_client(MockStreamingClient {
-                sse_bytes: sse_bytes_from_json_events(&[event]),
+                sse_bytes: sse_bytes_from_json_events(&[
+                    event,
+                    // A terminal response must not be overwritten by trailing events.
+                    json!({"type":"response.failed","sequence_number":2,
+                        "response":sample_response(ResponseStatus::Failed)}),
+                ]),
             })
             .api_key("test-key")
             .build()

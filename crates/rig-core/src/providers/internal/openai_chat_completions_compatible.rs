@@ -359,7 +359,7 @@ where
                 Err(error) => {
                     tracing::error!(?error, "SSE error");
                     terminated_with_error = true;
-                    yield Err(CompletionError::ProviderError(error.to_string()));
+                    yield Err(CompletionError::HttpError(error));
                     break;
                 }
             }
@@ -367,18 +367,20 @@ where
 
         event_source.close();
 
-        if terminated_with_error {
+        // After an error only an explicit usage receipt may leave the adapter.
+        if terminated_with_error && final_usage.is_none() {
             return;
         }
+        if !terminated_with_error {
+            if let Some(content) = take_pending_reasoning(&mut pending_reasoning) {
+                yield Ok(RawStreamingChoice::Reasoning { id: None, content });
+            }
 
-        if let Some(content) = take_pending_reasoning(&mut pending_reasoning) {
-            yield Ok(RawStreamingChoice::Reasoning { id: None, content });
-        }
-
-        for tool_call in
-            take_finalized_tool_calls(&mut tool_calls, DroppedToolCallContext::EndOfStream)
-        {
-            yield Ok(RawStreamingChoice::ToolCall(tool_call));
+            for tool_call in
+                take_finalized_tool_calls(&mut tool_calls, DroppedToolCallContext::EndOfStream)
+            {
+                yield Ok(RawStreamingChoice::ToolCall(tool_call));
+            }
         }
 
         let final_usage = final_usage.unwrap_or_default();

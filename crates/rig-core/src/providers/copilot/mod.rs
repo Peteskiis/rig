@@ -1534,7 +1534,7 @@ mod tests {
         route_for_model,
     };
     use crate::client::CompletionClient;
-    use crate::completion::CompletionModel;
+    use crate::completion::{CompletionError, CompletionModel};
     use crate::http_client;
     use crate::providers::internal::openai_chat_completions_compatible::test_support::{
         sse_bytes_from_data_lines, sse_bytes_from_json_events,
@@ -1878,10 +1878,12 @@ mod tests {
             match item {
                 Ok(StreamedAssistantContent::ToolCallDelta { .. }) => {}
                 Err(err) => {
-                    assert_eq!(
-                        err.to_string(),
-                        "ProviderError: Invalid status code: 502 Bad Gateway"
-                    );
+                    assert!(matches!(
+                        err,
+                        CompletionError::HttpError(http_client::Error::InvalidStatusCode(
+                            http::StatusCode::BAD_GATEWAY
+                        ))
+                    ));
                     saw_error = true;
                     break;
                 }

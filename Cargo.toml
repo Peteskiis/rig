@@ -61,7 +61,7 @@ deranged = "=0.5.8"
 dotenvy = "0.15.7"
 epub = "2.1.4"
 ethers = "2.0.14"
-eventsource-stream = "0.2.3"
+eventsource-stream2 = "0.4.0"
 fastembed = { version = "4.9.1", default-features = false }
 fastrand = "2.3.0"
 futures = "0.3.32"

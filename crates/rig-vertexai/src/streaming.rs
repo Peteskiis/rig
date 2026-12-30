@@ -4,7 +4,7 @@ use crate::types::{
     completion_request::VertexCompletionRequest,
     completion_response::{assistant_parts, vertex_usage},
 };
-use eventsource_stream::Eventsource;
+use eventsource_stream2::Eventsource;
 use futures::StreamExt;
 use google_cloud_aiplatform_v1::model::{GenerateContentResponse, candidate::FinishReason};
 use google_cloud_auth::credentials::CacheableResource;

@@ -10,7 +10,7 @@ use crate::{
     wasm_compat::{WasmCompatSend, WasmCompatSendStream},
 };
 use bytes::Bytes;
-use eventsource_stream::{Event as MessageEvent, EventStreamError, Eventsource};
+use eventsource_stream2::{Event as MessageEvent, EventStreamError, Eventsource};
 use futures::Stream;
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32")))]
 use futures::{future::BoxFuture, stream::BoxStream};
@@ -293,7 +293,15 @@ where
                             }
                             return Poll::Ready(Some(Ok(Event::Message(event))));
                         }
-                        Poll::Ready(Some(Err(EventStreamError::Transport(err)))) => {
+                        Poll::Ready(Some(Err(error))) => {
+                            let Some(err) = error.into_transport() else {
+                                // The decoder retains malformed input. Polling it again would
+                                // repeatedly fail on the same bytes.
+                                this.state.set(SourceState::Closed);
+                                return Poll::Ready(Some(Err(super::Error::Instance(
+                                    "invalid UTF-8 in SSE stream".into(),
+                                ))));
+                            };
                             // Connection error while open - start fresh retry cycle
                             if let Some(delay_duration) = this.retry_policy.retry(&err, None) {
                                 // Transition: Open -> WaitingToRetry
@@ -307,14 +315,6 @@ where
                                 this.state.set(SourceState::Closed);
                                 return Poll::Ready(Some(Err(err)));
                             }
-                        }
-                        Poll::Ready(Some(Err(EventStreamError::Parser(_)))) => {
-                            // Parser errors are recoverable - continue polling
-                            continue;
-                        }
-                        Poll::Ready(Some(Err(EventStreamError::Utf8(_)))) => {
-                            // UTF-8 errors are recoverable - continue polling
-                            continue;
                         }
                         Poll::Ready(None) => {
                             // Transition: Open -> Closed
@@ -395,5 +395,48 @@ fn check_response<T>(
         Ok(response)
     } else {
         Err(super::Error::InvalidContentType(content_type.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_client::Error;
+    use futures::{StreamExt, stream};
+
+    fn open(
+        chunks: impl IntoIterator<Item = StreamResult<Bytes>, IntoIter: Send + 'static>,
+    ) -> GenericEventSource<reqwest::Client, Bytes> {
+        GenericEventSource {
+            client: reqwest::Client::new(),
+            req: Request::new(Bytes::new()),
+            retry_policy: DEFAULT_RETRY,
+            last_event_id: None,
+            allow_missing_content_type: false,
+            state: SourceState::Open {
+                event_stream: Box::pin(stream::iter(chunks).eventsource()),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn leading_utf8_bom_preserves_first_event_and_transport_errors() {
+        let mut events = open([
+            Ok(Bytes::from_static(b"\xef\xbb\xbfid: 7\ndata: hello\n\n")),
+            Err(Error::StreamEnded),
+        ]);
+        let Some(Ok(Event::Message(first))) = events.next().await else {
+            panic!("missing first event");
+        };
+        assert_eq!(first.id, "7");
+        assert_eq!(first.data, "hello");
+        assert!(matches!(events.next().await, Some(Err(Error::StreamEnded))));
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_closes_the_stream_after_one_error() {
+        let mut events = open([Ok(Bytes::from_static(b"data: \xff\n\n"))]);
+        assert!(matches!(events.next().await, Some(Err(Error::Instance(_)))));
+        assert!(events.next().await.is_none());
     }
 }

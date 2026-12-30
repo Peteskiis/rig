@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 async-stream.workspace = true
 base64.workspace = true
-eventsource-stream.workspace = true
+eventsource-stream2.workspace = true
 futures.workspace = true
 reqwest = { workspace = true, features = ["json", "stream", "rustls"] }
 google-cloud-aiplatform-v1 = { workspace = true }

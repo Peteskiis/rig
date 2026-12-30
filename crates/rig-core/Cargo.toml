@@ -48,7 +48,7 @@ serenity = { workspace = true, optional = true }
 fastrand = { workspace = true }
 nanoid = { workspace = true }
 getrandom = { workspace = true, optional = true }
-eventsource-stream = { workspace = true }
+eventsource-stream2 = { workspace = true }
 pin-project-lite = { workspace = true }
 futures-timer = { workspace = true }
 wasm-bindgen-futures = { workspace = true, optional = true }

@@ -3567,13 +3567,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "eventsource-stream"
-version = "0.2.3"
+name = "eventsource-stream2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74fef4569247a5f429d9156b9d0a2599914385dd189c539334c625d8099d90ab"
+checksum = "19c3a8f583b8c642fc093f90ace35d72169d0802bc96d54702f17c40e7a7a0db"
 dependencies = [
  "futures-core",
- "nom 7.1.3",
+ "memchr",
  "pin-project-lite",
 ]
 
@@ -6686,9 +6686,9 @@ dependencies = [
 
 [[package]]
 name = "memchr"
-version = "2.8.0"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memmap2"
@@ -9214,7 +9214,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "epub",
- "eventsource-stream",
+ "eventsource-stream2",
  "fastrand",
  "futures",
  "futures-timer",
@@ -9531,7 +9531,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "base64 0.22.1",
- "eventsource-stream",
+ "eventsource-stream2",
  "futures",
  "google-cloud-aiplatform-v1",
  "google-cloud-auth",

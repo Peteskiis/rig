@@ -80,6 +80,17 @@ pub enum CompletionError {
     #[error("ResponseError: {0}")]
     ResponseError(String),
 
+    /// Terminal provider outcome with independently optional accounting metadata.
+    #[error("response.incomplete: {reason}")]
+    Incomplete {
+        /// Safe provider reason code, or "unknown" if unavailable.
+        reason: &'static str,
+        /// Actual usage, when reported.
+        usage: Option<Usage>,
+        /// Effective tier, when recognized.
+        service_tier: Option<ServiceTier>,
+    },
+
     /// Error returned by the completion model provider
     #[error("ProviderError: {0}")]
     ProviderError(String),

@@ -79,11 +79,15 @@ impl GetTokenUsage for StreamingCompletionResponse {
 
 impl GetServiceTier for StreamingCompletionResponse {
     fn service_tier(&self) -> Option<ServiceTier> {
-        match self.service_tier.as_ref()? {
-            OpenAIServiceTier::Default | OpenAIServiceTier::Standard => Some(ServiceTier::Standard),
-            OpenAIServiceTier::Fast | OpenAIServiceTier::Priority => Some(ServiceTier::Fast),
-            OpenAIServiceTier::Auto | OpenAIServiceTier::Flex | OpenAIServiceTier::Other(_) => None,
-        }
+        effective_tier(self.service_tier.as_ref())
+    }
+}
+
+fn effective_tier(tier: Option<&OpenAIServiceTier>) -> Option<ServiceTier> {
+    match tier? {
+        OpenAIServiceTier::Default | OpenAIServiceTier::Standard => Some(ServiceTier::Standard),
+        OpenAIServiceTier::Fast | OpenAIServiceTier::Priority => Some(ServiceTier::Fast),
+        OpenAIServiceTier::Auto | OpenAIServiceTier::Flex | OpenAIServiceTier::Other(_) => None,
     }
 }
 
@@ -115,6 +119,23 @@ pub enum ResponseChunkKind {
     ResponseIncomplete,
 }
 
+fn incomplete(
+    reason: Option<&str>,
+    usage: Option<completion::Usage>,
+    service_tier: Option<ServiceTier>,
+) -> CompletionError {
+    let reason = match reason {
+        Some("max_output_tokens") => "max_output_tokens",
+        Some("content_filter") => "content_filter",
+        _ => "unknown",
+    };
+    CompletionError::Incomplete {
+        reason,
+        usage,
+        service_tier,
+    }
+}
+
 fn response_chunk_error_message(
     kind: &ResponseChunkKind,
     response: &CompletionResponse,
@@ -138,6 +159,19 @@ fn response_chunk_error_message(
         }
         _ => None,
     }
+}
+
+// An incomplete output item may not satisfy the full response schema.
+// Decode the terminal fields independently so an unknown item cannot hide usage.
+fn incomplete_from_value(value: &serde_json::Value) -> CompletionError {
+    let response = &value["response"];
+    let usage = serde_json::from_value::<ResponsesUsage>(response["usage"].clone()).ok();
+    let tier = serde_json::from_value::<OpenAIServiceTier>(response["service_tier"].clone()).ok();
+    incomplete(
+        response["incomplete_details"]["reason"].as_str(),
+        usage.token_usage(),
+        effective_tier(tier.as_ref()),
+    )
 }
 
 /// Message of a top-level `{"type":"error"}` stream event, which matches no
@@ -185,10 +219,6 @@ impl ResponsesStreamOptions {
 
     pub(crate) const fn strict_with_immediate_tool_calls() -> Self {
         Self::StrictWithImmediateToolCalls
-    }
-
-    const fn errors_on_terminal_response(self) -> bool {
-        true
     }
 
     const fn emits_completed_tool_calls_immediately(self) -> bool {
@@ -366,7 +396,6 @@ impl RawChoiceAccumulator {
         kind: ResponseChunkKind,
         response: CompletionResponse,
         provider_name: &str,
-        options: ResponsesStreamOptions,
     ) -> Result<(), CompletionError> {
         match kind {
             ResponseChunkKind::ResponseCompleted => {
@@ -376,9 +405,15 @@ impl RawChoiceAccumulator {
                 self.final_service_tier = response.additional_parameters.service_tier;
                 Ok(())
             }
-            ResponseChunkKind::ResponseFailed | ResponseChunkKind::ResponseIncomplete
-                if options.errors_on_terminal_response() =>
-            {
+            ResponseChunkKind::ResponseIncomplete => Err(incomplete(
+                response
+                    .incomplete_details
+                    .as_ref()
+                    .map(|d| d.reason.as_str()),
+                response.usage.token_usage(),
+                response.service_tier(),
+            )),
+            ResponseChunkKind::ResponseFailed => {
                 let error_message = response_chunk_error_message(&kind, &response, provider_name)
                     .unwrap_or_else(|| {
                         format!(
@@ -474,7 +509,7 @@ pub(crate) fn raw_choices_from_sse_body(
                 }
                 StreamingCompletionChunk::Response(chunk) => {
                     let ResponseChunk { kind, response, .. } = *chunk;
-                    accumulator.record_response_chunk(kind, response, provider_name, options)?;
+                    accumulator.record_response_chunk(kind, response, provider_name)?;
                 }
             }
             continue;
@@ -555,7 +590,7 @@ pub(crate) fn raw_choices_from_sse_body(
                     }) else {
                         continue;
                     };
-                    accumulator.record_response_chunk(kind, response, provider_name, options)?;
+                    accumulator.record_response_chunk(kind, response, provider_name)?;
                 }
             }
             Some("error") => {
@@ -693,6 +728,14 @@ where
                         let Err(err) = data else {
                             continue;
                         };
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&evt.data)
+                            && value["type"] == "response.incomplete" {
+                            let error = incomplete_from_value(&value);
+                            diagnostics.log_failure(provider_name, &error);
+                            terminated_with_error = true;
+                            yield Err(error);
+                            break;
+                        }
                         if let Some(message) = stream_error_event_message(&evt.data) {
                             let error = CompletionError::ProviderError(message);
                             diagnostics.log_failure(provider_name, &error);
@@ -725,7 +768,7 @@ where
                                 span.record("gen_ai.response.model", response.model.as_str());
                             }
                             if let Err(error) =
-                                accumulator.record_response_chunk(kind, response, provider_name, options)
+                                accumulator.record_response_chunk(kind, response, provider_name)
                             {
                                 diagnostics.log_failure(provider_name, &error);
                                 terminated_with_error = true;
@@ -1325,6 +1368,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_preserves_usage_even_for_partial_output() {
+        for tier in [None, Some("priority")] {
+            for full in [false, true] {
+                let mut response = json!(sample_response(ResponseStatus::Incomplete));
+                if !full {
+                    response = json!({"output":[{"type":"message"}]});
+                }
+                response["incomplete_details"] = json!({"reason":"content_filter"});
+                response["service_tier"] = json!(tier);
+                let mut usage = ResponsesUsage::new();
+                usage.input_tokens = 42;
+                response["usage"] = json!(usage);
+                let err = first_error_from_event(
+                    json!({"type":"response.incomplete","sequence_number":1,"response":response}),
+                )
+                .await;
+                let crate::completion::CompletionError::Incomplete {
+                    reason,
+                    usage,
+                    service_tier,
+                } = err
+                else {
+                    panic!("{err}")
+                };
+                assert_eq!(reason, "content_filter");
+                assert_eq!(usage.unwrap().input_tokens, 42);
+                assert_eq!(
+                    service_tier,
+                    tier.map(|_| crate::completion::ServiceTier::Fast)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn response_incomplete_chunk_uses_incomplete_details_reason() {
         let mut response = sample_response(ResponseStatus::Incomplete);
         response.incomplete_details = Some(IncompleteDetailsReason {
@@ -1339,10 +1417,7 @@ mod tests {
 
         let err = first_error_from_event(event).await;
 
-        assert_eq!(
-            err.to_string(),
-            "ProviderError: OpenAI response stream was incomplete: max_output_tokens"
-        );
+        assert_eq!(err.to_string(), "response.incomplete: max_output_tokens");
     }
 
     #[tokio::test]

@@ -128,56 +128,61 @@ fn incomplete(
     }
 }
 
-fn response_chunk_error_message(
-    kind: &ResponseChunkKind,
-    response: &CompletionResponse,
-    provider_name: &str,
-) -> Option<String> {
-    match kind {
-        ResponseChunkKind::ResponseFailed => Some(response_error_message(
-            response.error.as_ref(),
-            &format!("{provider_name} response stream returned a failed response"),
-        )),
-        ResponseChunkKind::ResponseIncomplete => {
-            let reason = response
-                .incomplete_details
-                .as_ref()
-                .map(|details| details.reason.as_str())
-                .unwrap_or("unknown reason");
+fn failed_message(response: &CompletionResponse, provider_name: &str) -> String {
+    response_error_message(
+        response.error.as_ref(),
+        &format!("{provider_name} response stream returned a failed response"),
+    )
+}
 
-            Some(format!(
-                "{provider_name} response stream was incomplete: {reason}"
-            ))
-        }
-        _ => None,
-    }
+fn incomplete_response(response: &CompletionResponse) -> CompletionError {
+    incomplete(
+        response
+            .incomplete_details
+            .as_ref()
+            .map(|d| d.reason.as_str()),
+        response.usage.token_usage(),
+        response.service_tier(),
+    )
 }
 
 // An incomplete output item may not satisfy the full response schema.
 // Decode the terminal fields independently so an unknown item cannot hide usage.
 fn incomplete_from_value(value: &serde_json::Value) -> CompletionError {
-    let response = &value["response"];
-    let usage = serde_json::from_value::<ResponsesUsage>(response["usage"].clone()).ok();
-    let tier = serde_json::from_value::<OpenAIServiceTier>(response["service_tier"].clone()).ok();
+    let usage = value
+        .pointer("/response/usage")
+        .and_then(|v| ResponsesUsage::deserialize(v).ok());
+    let tier = value
+        .pointer("/response/service_tier")
+        .and_then(|v| OpenAIServiceTier::deserialize(v).ok());
     incomplete(
-        response["incomplete_details"]["reason"].as_str(),
+        value
+            .pointer("/response/incomplete_details/reason")
+            .and_then(serde_json::Value::as_str),
         usage.token_usage(),
         super::effective_tier(tier.as_ref()),
     )
 }
 
+fn stream_error_event(data: &str) -> Option<CompletionError> {
+    let value = serde_json::from_str::<serde_json::Value>(data).ok()?;
+    if value.get("type")?.as_str()? == "response.incomplete" {
+        return Some(incomplete_from_value(&value));
+    }
+    stream_error_event_message(&value, data).map(CompletionError::ProviderError)
+}
+
 /// Message of a top-level `{"type":"error"}` stream event, which matches no
 /// [`StreamingCompletionChunk`] shape. Streams carry `code`/`message` at the top
 /// level; buffered bodies nest them under `error`.
-fn stream_error_event_message(data: &str) -> Option<String> {
-    let value = serde_json::from_str::<serde_json::Value>(data).ok()?;
+fn stream_error_event_message(value: &serde_json::Value, data: &str) -> Option<String> {
     if value.get("type").and_then(serde_json::Value::as_str) != Some("error") {
         return None;
     }
     let body = value
         .get("error")
         .filter(|error| error.is_object())
-        .unwrap_or(&value);
+        .unwrap_or(value);
     let text = |key| body.get(key).and_then(serde_json::Value::as_str);
     let message = text("message").unwrap_or(data);
     Some(match text("code").filter(|code| !code.is_empty()) {
@@ -242,9 +247,11 @@ pub(crate) fn parse_sse_completion_body(
                         completed = Some(response);
                         break;
                     }
-                    ResponseChunkKind::ResponseFailed | ResponseChunkKind::ResponseIncomplete => {
-                        provider_error =
-                            response_chunk_error_message(&kind, &response, provider_name);
+                    ResponseChunkKind::ResponseIncomplete => {
+                        return Err(incomplete_response(&response));
+                    }
+                    ResponseChunkKind::ResponseFailed => {
+                        provider_error = Some(failed_message(&response, provider_name))
                     }
                     _ => {}
                 }
@@ -264,23 +271,15 @@ pub(crate) fn parse_sse_completion_body(
                     break;
                 }
             }
-            Some("response.failed") | Some("response.incomplete") => {
+            Some("response.incomplete") => return Err(incomplete_from_value(&value)),
+            Some("response.failed") => {
                 provider_error = value
                     .get("response")
                     .cloned()
                     .and_then(|response| {
                         serde_json::from_value::<CompletionResponse>(response).ok()
                     })
-                    .and_then(|response| {
-                        let kind = if value.get("type").and_then(serde_json::Value::as_str)
-                            == Some("response.failed")
-                        {
-                            ResponseChunkKind::ResponseFailed
-                        } else {
-                            ResponseChunkKind::ResponseIncomplete
-                        };
-                        response_chunk_error_message(&kind, &response, provider_name)
-                    })
+                    .map(|response| failed_message(&response, provider_name))
                     .or_else(|| {
                         value
                             .get("error")
@@ -291,7 +290,7 @@ pub(crate) fn parse_sse_completion_body(
                     .or_else(|| Some(data.to_string()));
             }
             Some("error") => {
-                provider_error = stream_error_event_message(data);
+                provider_error = stream_error_event_message(&value, data);
             }
             _ => {}
         }
@@ -397,24 +396,10 @@ impl RawChoiceAccumulator {
                 self.final_service_tier = response.additional_parameters.service_tier;
                 Ok(())
             }
-            ResponseChunkKind::ResponseIncomplete => Err(incomplete(
-                response
-                    .incomplete_details
-                    .as_ref()
-                    .map(|d| d.reason.as_str()),
-                response.usage.token_usage(),
-                response.service_tier(),
+            ResponseChunkKind::ResponseIncomplete => Err(incomplete_response(&response)),
+            ResponseChunkKind::ResponseFailed => Err(CompletionError::ProviderError(
+                failed_message(&response, provider_name),
             )),
-            ResponseChunkKind::ResponseFailed => {
-                let error_message = response_chunk_error_message(&kind, &response, provider_name)
-                    .unwrap_or_else(|| {
-                        format!(
-                            "{provider_name} returned terminal response {:?} without an error message",
-                            kind
-                        )
-                    });
-                Err(CompletionError::ProviderError(error_message))
-            }
             _ => Ok(()),
         }
     }
@@ -571,13 +556,13 @@ pub(crate) fn raw_choices_from_sse_body(
                     });
                 }
             }
-            Some("response.completed") | Some("response.failed") | Some("response.incomplete") => {
+            Some("response.incomplete") => return Err(incomplete_from_value(&value)),
+            Some("response.completed") | Some("response.failed") => {
                 if let Some(response) = value.get("response").cloned() {
                     let response = serde_json::from_value::<CompletionResponse>(response)?;
                     let Some(kind) = (match value.get("type").and_then(serde_json::Value::as_str) {
                         Some("response.completed") => Some(ResponseChunkKind::ResponseCompleted),
                         Some("response.failed") => Some(ResponseChunkKind::ResponseFailed),
-                        Some("response.incomplete") => Some(ResponseChunkKind::ResponseIncomplete),
                         _ => None,
                     }) else {
                         continue;
@@ -587,7 +572,7 @@ pub(crate) fn raw_choices_from_sse_body(
             }
             Some("error") => {
                 return Err(CompletionError::ProviderError(
-                    stream_error_event_message(data).unwrap_or_else(|| data.to_owned()),
+                    stream_error_event_message(&value, data).unwrap_or_else(|| data.to_owned()),
                 ));
             }
             _ => {}
@@ -720,16 +705,7 @@ where
                         let Err(err) = data else {
                             continue;
                         };
-                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&evt.data)
-                            && value["type"] == "response.incomplete" {
-                            let error = incomplete_from_value(&value);
-                            diagnostics.log_failure(provider_name, &error);
-                            terminated_with_error = true;
-                            yield Err(error);
-                            break;
-                        }
-                        if let Some(message) = stream_error_event_message(&evt.data) {
-                            let error = CompletionError::ProviderError(message);
+                        if let Some(error) = stream_error_event(&evt.data) {
                             diagnostics.log_failure(provider_name, &error);
                             terminated_with_error = true;
                             yield Err(error);
@@ -1372,25 +1348,44 @@ mod tests {
                 let mut usage = ResponsesUsage::new();
                 usage.input_tokens = 42;
                 response["usage"] = json!(usage);
-                let err = first_error_from_event(
-                    json!({"type":"response.incomplete","sequence_number":1,"response":response}),
-                )
-                .await;
-                let crate::completion::CompletionError::Incomplete {
-                    reason,
-                    usage,
-                    service_tier,
-                } = err
-                else {
-                    panic!("{err}")
-                };
-                assert_eq!(reason, "content_filter");
-                assert_eq!(usage.unwrap().input_tokens, 42);
-                assert_eq!(
-                    service_tier,
-                    tier.map(|_| crate::completion::ServiceTier::Fast)
-                );
+                let event =
+                    json!({"type":"response.incomplete","sequence_number":1,"response":response});
+                let body = format!("data: {event}\n\n");
+                for err in [
+                    first_error_from_event(event).await,
+                    super::parse_sse_completion_body(&body, "OpenAI").unwrap_err(),
+                    super::raw_choices_from_sse_body(&body, ResponsesUsage::new(), "OpenAI")
+                        .unwrap_err(),
+                ] {
+                    let crate::completion::CompletionError::Incomplete {
+                        reason,
+                        usage,
+                        service_tier,
+                    } = err
+                    else {
+                        panic!("{err}")
+                    };
+                    assert_eq!(reason, "content_filter");
+                    assert_eq!(usage.unwrap().input_tokens, 42);
+                    assert_eq!(
+                        service_tier,
+                        tier.map(|_| crate::completion::ServiceTier::Fast)
+                    );
+                }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_incomplete_reason_does_not_expose_partial_payload() {
+        let event = json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"private"},"output":"private"}});
+        let body = format!("data: {event}\n\n");
+        for error in [
+            first_error_from_event(event).await,
+            super::parse_sse_completion_body(&body, "OpenAI").unwrap_err(),
+            super::raw_choices_from_sse_body(&body, ResponsesUsage::new(), "OpenAI").unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "response.incomplete: unknown");
         }
     }
 

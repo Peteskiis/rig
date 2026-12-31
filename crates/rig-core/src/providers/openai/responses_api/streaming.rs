@@ -79,15 +79,7 @@ impl GetTokenUsage for StreamingCompletionResponse {
 
 impl GetServiceTier for StreamingCompletionResponse {
     fn service_tier(&self) -> Option<ServiceTier> {
-        effective_tier(self.service_tier.as_ref())
-    }
-}
-
-fn effective_tier(tier: Option<&OpenAIServiceTier>) -> Option<ServiceTier> {
-    match tier? {
-        OpenAIServiceTier::Default | OpenAIServiceTier::Standard => Some(ServiceTier::Standard),
-        OpenAIServiceTier::Fast | OpenAIServiceTier::Priority => Some(ServiceTier::Fast),
-        OpenAIServiceTier::Auto | OpenAIServiceTier::Flex | OpenAIServiceTier::Other(_) => None,
+        super::effective_tier(self.service_tier.as_ref())
     }
 }
 
@@ -170,7 +162,7 @@ fn incomplete_from_value(value: &serde_json::Value) -> CompletionError {
     incomplete(
         response["incomplete_details"]["reason"].as_str(),
         usage.token_usage(),
-        effective_tier(tier.as_ref()),
+        super::effective_tier(tier.as_ref()),
     )
 }
 

@@ -1107,11 +1107,15 @@ pub struct CompletionResponse {
 
 impl GetServiceTier for CompletionResponse {
     fn service_tier(&self) -> Option<ServiceTier> {
-        match self.additional_parameters.service_tier.as_ref()? {
-            OpenAIServiceTier::Default | OpenAIServiceTier::Standard => Some(ServiceTier::Standard),
-            OpenAIServiceTier::Fast | OpenAIServiceTier::Priority => Some(ServiceTier::Fast),
-            OpenAIServiceTier::Auto | OpenAIServiceTier::Flex | OpenAIServiceTier::Other(_) => None,
-        }
+        effective_tier(self.additional_parameters.service_tier.as_ref())
+    }
+}
+
+fn effective_tier(tier: Option<&OpenAIServiceTier>) -> Option<ServiceTier> {
+    match tier? {
+        OpenAIServiceTier::Default | OpenAIServiceTier::Standard => Some(ServiceTier::Standard),
+        OpenAIServiceTier::Fast | OpenAIServiceTier::Priority => Some(ServiceTier::Fast),
+        OpenAIServiceTier::Auto | OpenAIServiceTier::Flex | OpenAIServiceTier::Other(_) => None,
     }
 }
 

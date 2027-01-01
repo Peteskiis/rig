@@ -73,7 +73,10 @@ pub(crate) fn reasoning_choices_from_done_item(
 
 impl GetTokenUsage for StreamingCompletionResponse {
     fn token_usage(&self) -> Option<crate::completion::Usage> {
-        self.usage.token_usage()
+        // The accumulator starts with an empty record even when no usage arrives.
+        self.usage
+            .token_usage()
+            .filter(|usage| *usage != completion::Usage::new())
     }
 }
 
@@ -146,12 +149,26 @@ fn incomplete_response(response: &CompletionResponse) -> CompletionError {
     )
 }
 
+// Preserve the billable counts even when optional breakdowns are absent or partial.
+// A missing input or output count cannot be inferred as zero.
+fn incomplete_usage(value: &serde_json::Value) -> Option<completion::Usage> {
+    let count = |path| value.pointer(path).and_then(serde_json::Value::as_u64);
+    let input_tokens = count("/input_tokens")?;
+    let output_tokens = count("/output_tokens")?;
+    Some(completion::Usage {
+        input_tokens,
+        output_tokens,
+        total_tokens: count("/total_tokens").or_else(|| input_tokens.checked_add(output_tokens))?,
+        cached_input_tokens: count("/input_tokens_details/cached_tokens").unwrap_or_default(),
+        reasoning_tokens: count("/output_tokens_details/reasoning_tokens").unwrap_or_default(),
+        ..completion::Usage::new()
+    })
+}
+
 // An incomplete output item may not satisfy the full response schema.
 // Decode the terminal fields independently so an unknown item cannot hide usage.
 fn incomplete_from_value(value: &serde_json::Value) -> CompletionError {
-    let usage = value
-        .pointer("/response/usage")
-        .and_then(|v| ResponsesUsage::deserialize(v).ok());
+    let usage = value.pointer("/response/usage").and_then(incomplete_usage);
     let tier = value
         .pointer("/response/service_tier")
         .and_then(|v| OpenAIServiceTier::deserialize(v).ok());
@@ -159,7 +176,7 @@ fn incomplete_from_value(value: &serde_json::Value) -> CompletionError {
         value
             .pointer("/response/incomplete_details/reason")
             .and_then(serde_json::Value::as_str),
-        usage.token_usage(),
+        usage,
         super::effective_tier(tier.as_ref()),
     )
 }
@@ -1345,9 +1362,11 @@ mod tests {
                 }
                 response["incomplete_details"] = json!({"reason":"content_filter"});
                 response["service_tier"] = json!(tier);
-                let mut usage = ResponsesUsage::new();
-                usage.input_tokens = 42;
-                response["usage"] = json!(usage);
+                response["usage"] = json!({"input_tokens":42,"output_tokens":7,"total_tokens":49,
+                    "input_tokens_details":{"cached_tokens":11}});
+                if full && tier.is_some() {
+                    response["usage"]["output_tokens_details"] = json!({"reasoning_tokens":2});
+                }
                 let event =
                     json!({"type":"response.incomplete","sequence_number":1,"response":response});
                 let body = format!("data: {event}\n\n");
@@ -1366,7 +1385,16 @@ mod tests {
                         panic!("{err}")
                     };
                     assert_eq!(reason, "content_filter");
-                    assert_eq!(usage.unwrap().input_tokens, 42);
+                    let usage = usage.unwrap();
+                    assert_eq!(
+                        (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+                        (42, 7, 49)
+                    );
+                    assert_eq!(usage.cached_input_tokens, 11);
+                    assert_eq!(
+                        usage.reasoning_tokens,
+                        if full && tier.is_some() { 2 } else { 0 }
+                    );
                     assert_eq!(
                         service_tier,
                         tier.map(|_| crate::completion::ServiceTier::Fast)
@@ -1374,6 +1402,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn incomplete_usage_requires_both_counts_but_can_derive_the_total() {
+        assert!(super::incomplete_usage(&json!({"input_tokens":10})).is_none());
+        assert!(super::incomplete_usage(&json!({"output_tokens":3})).is_none());
+        let usage = super::incomplete_usage(
+            &json!({"input_tokens":10,"output_tokens":3,"output_tokens_details":{}}),
+        )
+        .unwrap();
+        assert_eq!(usage.total_tokens, 13);
     }
 
     #[tokio::test]
@@ -1458,6 +1497,14 @@ mod tests {
             stream.next().await.is_none(),
             "stream should terminate immediately after the first terminal error"
         );
+    }
+
+    #[tokio::test]
+    async fn completed_without_usage_has_no_receipt() {
+        let response = sample_response(ResponseStatus::Completed);
+        let event = json!({"type":"response.completed","sequence_number":1,"response":response});
+        let final_response = final_response_from_event(event).await;
+        assert!(crate::completion::GetTokenUsage::token_usage(&final_response).is_none());
     }
 
     #[tokio::test]
